@@ -1083,8 +1083,14 @@ function maisUmMes(iso){
 // aviso do Asaas, sincronização). Sem ele (dados antigos), vale um mês depois
 // do último pagamento ou do vencimento, o que for mais tarde. Sem nenhuma
 // data, não dá para saber: continua valendo. O servidor usa a mesma regra.
+// Se a próxima cobrança (dueDate) vence depois do pagoAte, vale até ela: o
+// cliente pagou tudo o que foi cobrado (ex.: o Asaas mudou o dia de vencimento
+// e não existe cobrança no meio).
 function fimDoPago(m){
-  if(DATA_ISO_RE.test(m?.pagoAte||'')) return String(m.pagoAte).slice(0,10);
+  if(DATA_ISO_RE.test(m?.pagoAte||'')){
+    const pa = String(m.pagoAte).slice(0,10), dv = DATA_ISO_RE.test(m?.dueDate||'') ? String(m.dueDate).slice(0,10) : '';
+    return dv > pa ? dv : pa;
+  }
   const datas = [m?.lastPaymentDate, m?.dueDate].filter(x=>DATA_ISO_RE.test(x||'')).map(maisUmMes).sort();
   return datas.length ? datas[datas.length-1] : null;
 }
@@ -3035,8 +3041,9 @@ function precoParaCobrar(appt, service){
     out.motivoCheio = `A assinatura está pausada${principal.pausadoAte?` até ${new Date(principal.pausadoAte+'T12:00').toLocaleDateString('pt-BR')}`:''} — o plano não vale durante a pausa.`;
   } else if(principal.status === 'atrasado' || vencido){
     out.priceNote = ' (clube em atraso — valor cheio)';
-    out.motivoCheio = principal.dueDate
-      ? `Mensalidade venceu em ${new Date(String(principal.dueDate)+'T12:00').toLocaleDateString('pt-BR')} e não foi paga — o plano não vale enquanto estiver em atraso.`
+    const venceuEm = principal.status==='pago' ? fimDoPago(principal) : principal.dueDate;   // "pago": vale até o fim do pago
+    out.motivoCheio = venceuEm
+      ? `Mensalidade venceu em ${new Date(String(venceuEm).slice(0,10)+'T12:00').toLocaleDateString('pt-BR')} e não foi paga — o plano não vale enquanto estiver em atraso.`
       : 'Assinante com mensalidade atrasada — o plano não vale enquanto estiver em atraso.';
   } else {
     out.priceNote = ` (assinatura ${esc(principal.status)})`;
@@ -9669,6 +9676,102 @@ function blocoComparativo(){
     </div>`;
 }
 
+// ---- CLIENTES PERDIDOS POR PROFISSIONAL (mês) ----
+// "Cliente do barbeiro" = a última visita concluída ANTES do mês foi com ele.
+// No mês escolhido:
+//  - trocou: veio na barbearia, mas só com outro barbeiro (mostra quantas vezes,
+//    no mês e desde a última vez com o barbeiro dele, e se voltou depois);
+//  - sumiu: passou de PERDIDO_DIAS sem vir neste mês e não veio mais.
+// Só conta atendimentos concluídos da agenda. Cliente reconhecido pelo telefone
+// (ou pelo nome quando não tem telefone).
+const PERDIDO_DIAS = 45;      // sem vir há mais que isso = sumiu
+const CARTEIRA_DIAS = 60;     // última visita até 60 dias antes do mês = ainda era cliente ativo
+function diasEntreISO(a, b){ return Math.round((new Date(b+'T12:00') - new Date(a+'T12:00')) / 86400000); }
+function clientesPerdidosNoMes(appointments, ym, hojeISO){
+  const [inicio, fim] = limitesDoMes(ym);
+  const ref = hojeISO < fim ? hojeISO : fim;
+  const feitos = (appointments||[]).filter(a=>a.status==='concluido' && a.professionalId && a.date && a.date<=hojeISO);
+  // mesmo cliente com e sem telefone: o nome aponta para o telefone já visto
+  const telDoNome = {};
+  feitos.forEach(a=>{ const tl = telNorm(a.clientPhone), n = normNome(a.client); if(tl.length>=8 && n && !telDoNome[n]) telDoNome[n] = tl; });
+  const chave = a=>{ const tl = telNorm(a.clientPhone); if(tl.length>=8) return 't'+tl; const n = normNome(a.client); return n ? (telDoNome[n] ? 't'+telDoNome[n] : 'n'+n) : null; };
+  const porCliente = {};
+  feitos.forEach(a=>{ const k = chave(a); if(k) (porCliente[k] = porCliente[k] || []).push(a); });
+  const res = {};
+  const linha = id => (res[id] = res[id] || { carteira:0, ficaram:0, trocaram:[], sumiram:[] });
+  Object.values(porCliente).forEach(vs=>{
+    vs.sort((x,y)=>(x.date+(x.time||'')).localeCompare(y.date+(y.time||'')));
+    const antes = vs.filter(a=>a.date<inicio);
+    if(!antes.length) return;                         // cliente novo no mês: não era de ninguém
+    const ult = antes[antes.length-1], dono = ult.professionalId;
+    const noMes = vs.filter(a=>a.date>=inicio && a.date<=fim);
+    const depois = vs.filter(a=>a.date>fim);
+    const nome = ult.client || noMes[0]?.client || '', tel = ult.clientPhone || '';
+    const voltou = depois.find(a=>a.professionalId===dono);
+    if(noMes.length){
+      if(diasEntreISO(ult.date, inicio) > CARTEIRA_DIAS) return;   // estava afastado antes: não conta como perda do mês
+      const r = linha(dono); r.carteira++;
+      if(noMes.some(a=>a.professionalId===dono)){ r.ficaram++; return; }
+      const cont = {}; noMes.forEach(a=>{ cont[a.professionalId] = (cont[a.professionalId]||0)+1; });
+      const para = Object.keys(cont).sort((x,y)=>cont[y]-cont[x])[0];
+      const desde = vs.filter(a=>a.date>ult.date && a.professionalId===para).length;
+      const antesCom = antes.filter(a=>a.professionalId===para).length;
+      r.trocaram.push({ nome, tel, para, vezesNoMes: cont[para], vezesDesde: desde, jaTinhaIdoAntes: antesCom,
+        ultimaComDono: ult.date, voltouDepois: voltou ? voltou.date : null, deVez: desde>=2 && !voltou });
+    } else {
+      const cruza = addDaysISO(ult.date, PERDIDO_DIAS + 1);       // dia em que passou do limite
+      if(cruza < inicio || cruza > ref) return;
+      const r = linha(dono); r.carteira++;
+      const volta = depois[0];
+      r.sumiram.push({ nome, tel, ultimaVisita: ult.date, dias: diasEntreISO(ult.date, volta ? volta.date : hojeISO),
+        voltouDepois: volta ? { date: volta.date, professionalId: volta.professionalId } : null });
+    }
+  });
+  Object.values(res).forEach(r=>{ r.perdeu = r.trocaram.filter(x=>!x.voltouDepois).length + r.sumiram.filter(x=>!x.voltouDepois).length; });
+  return res;
+}
+function blocoClientesPerdidos(ym){
+  const dados = clientesPerdidosNoMes(state.appointments, ym, todayISO());
+  const nomeProf = id => (state.professionals||[]).find(p=>p.id===id)?.name || 'outro profissional';
+  const dataBR = d => d ? d.split('-').reverse().slice(0,2).join('/') : '';
+  const zap = (tel, nome, dias) => tel ? ` <a href="${waLink(tel, fillTemplate(state.messageTemplates?.winback || 'Sentimos sua falta, {cliente}! Já faz {dias} dias desde seu último corte. Que tal marcar um horário?', { cliente: String(nome).split(' ')[0], dias }))}" target="_blank" rel="noopener" style="color:var(--ok);font-size:11.5px;">chamar no WhatsApp</a>` : '';
+  const linhas = servingProfessionals().map(p=>({ p, r: dados[p.id] || { carteira:0, ficaram:0, trocaram:[], sumiram:[], perdeu:0 } }))
+    .sort((a,b)=>b.r.perdeu-a.r.perdeu);
+  return `
+    <div class="card" id="rel-perdidos" style="padding:20px;margin-bottom:24px;">
+      <div class="font-display" style="font-size:16px;font-weight:600;margin-bottom:4px;">Clientes perdidos por profissional — ${ymLabel(ym)}</div>
+      <div style="font-size:11.5px;color:var(--muted-2);margin-bottom:16px;line-height:1.5;">
+        Cliente do barbeiro = a última vez que cortou antes do mês foi com ele.
+        <b>Trocou</b>: veio no mês, mas só com outro barbeiro. <b>Sumiu</b>: passou de ${PERDIDO_DIAS} dias sem vir neste mês.
+        Use as setas do quadro "Desempenho por profissional — mês" para mudar o mês. Conta só atendimentos concluídos da agenda.
+      </div>
+      ${linhas.length===0 ? emptyState('Nenhum profissional cadastrado.') : `<div style="display:flex;flex-direction:column;gap:12px;">
+        ${linhas.map(({p, r})=>`
+          <details style="padding:12px 14px;border:1px solid var(--border);border-radius:10px;">
+            <summary style="cursor:pointer;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13.5px;">
+              <span style="font-weight:600;">${esc(p.name)} <span style="color:var(--muted-2);font-weight:400;font-size:11.5px;">${r.carteira} cliente(s) dele · ${r.ficaram} voltaram com ele</span></span>
+              <span style="font-size:12.5px;"><b style="color:${r.perdeu?'var(--bad)':'var(--ok)'};">perdeu ${r.perdeu}</b>
+                <span style="color:var(--muted);"> · trocou ${r.trocaram.length} · sumiu ${r.sumiram.length}</span></span>
+            </summary>
+            ${!r.trocaram.length && !r.sumiram.length ? `<div style="font-size:12.5px;color:var(--muted);margin-top:10px;">Nenhum cliente perdido neste mês.</div>` : ''}
+            ${r.trocaram.length ? `<div style="margin-top:12px;font-size:12px;color:var(--muted);font-weight:600;">Foram cortar com outro barbeiro</div>
+              ${r.trocaram.map(x=>`<div style="font-size:12.5px;padding:7px 0;border-top:1px solid var(--border);">
+                <b>${esc(x.nome)}</b> → ${esc(nomeProf(x.para))}: <span class="font-mono">${x.vezesNoMes}×</span> no mês, <span class="font-mono">${x.vezesDesde}×</span> desde a última vez com ${esc(p.name)} (${dataBR(x.ultimaComDono)})
+                ${x.voltouDepois ? `<span class="pill pill-ok" style="font-size:10.5px;">voltou com ${esc(p.name)} em ${dataBR(x.voltouDepois)}</span>`
+                  : x.deVez ? `<span class="pill pill-bad" style="font-size:10.5px;">trocou de vez</span>` : `<span class="pill pill-warn" style="font-size:10.5px;">só 1 vez até agora</span>`}
+                ${x.jaTinhaIdoAntes ? `<div style="font-size:11.5px;color:var(--muted-2);">Já tinha cortado ${x.jaTinhaIdoAntes}× com ${esc(nomeProf(x.para))} antes — costuma revezar.</div>` : ''}
+              </div>`).join('')}` : ''}
+            ${r.sumiram.length ? `<div style="margin-top:12px;font-size:12px;color:var(--muted);font-weight:600;">Sumiram da barbearia</div>
+              ${r.sumiram.map(x=>`<div style="font-size:12.5px;padding:7px 0;border-top:1px solid var(--border);">
+                <b>${esc(x.nome)}</b> — última vez em ${dataBR(x.ultimaVisita)}
+                ${x.voltouDepois ? `<span class="pill pill-ok" style="font-size:10.5px;">voltou em ${dataBR(x.voltouDepois.date)} com ${esc(nomeProf(x.voltouDepois.professionalId))}</span>`
+                  : `<span style="color:var(--bad);">(${x.dias} dias sem vir)</span>${zap(x.tel, x.nome, x.dias)}`}
+              </div>`).join('')}` : ''}
+          </details>`).join('')}
+      </div>`}
+    </div>`;
+}
+
 function renderRelatorios(view){
   const done = state.appointments.filter(a=>a.status==='concluido');
   const ticketMedio = done.length ? done.reduce((a,ap)=>a+valorRealAtendimento(ap),0)/done.length : 0;
@@ -9814,6 +9917,7 @@ function renderRelatorios(view){
         </div>
       `}
     </div>
+    ${isOwnerLevel() ? blocoClientesPerdidos(relatMes) : ''}
 
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;" class="dash-grid">
       <div class="card" style="padding:20px;">
