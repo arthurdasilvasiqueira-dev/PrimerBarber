@@ -2161,6 +2161,7 @@ function viewDashboard(){
       </div>` : ''}
     </div>
 
+    ${!isProfView ? blocoAlertasPagamento() : ''}
     ${overdueMembers>0 && !isProfView ? `
     <div class="card" style="padding:20px;margin-top:16px;border-color:var(--bad);">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
@@ -6563,6 +6564,7 @@ function renderClube(view){
 
   view.innerHTML = `
     ${pageHeader('Clube de Assinatura', 'Planos recorrentes e membros', `<div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn btn-ghost" id="btn-new-plan">${ICON.plus} Plano</button><button class="btn btn-gold" id="btn-new-member">${ICON.plus} Membro</button></div>`)}
+    ${blocoAlertasPagamento()}
 
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin-bottom:14px;">
       ${statCard('Receita recorrente (MRR)', BRL(mrr), 'potencial mensal — assinaturas não canceladas', 'ok')}
@@ -7065,6 +7067,9 @@ async function syncAsaas(opcoes){
     (result.results||[]).forEach(r=>{
       const m = s.subscriptionMembers.find(x=>x.id===r.memberId);
       if(!m) return;
+      // pagamento fora de ordem (pagou a mais nova com a mais antiga em aberto): alerta no Painel/Clube
+      const f = r.foraDeOrdem;
+      m.alertaPagamento = (f && f.abertaId && m.alertaIgnorado !== f.pagaId+':'+f.abertaId) ? f : null;
       // histórico de pagamentos confirmados no Asaas (reconstrói meses anteriores)
       (r.historico||[]).forEach(h=>registrarPagamentoNoHistorico(m, h.date, h.amount));
       const antes = m.lastPaymentDate;
@@ -7096,6 +7101,49 @@ async function syncAsaas(opcoes){
     ? `Sincronizado — ${novosPagamentos} pagamento(s) novo(s) deste mês encontrado(s).`
     : `Sincronizado — ${total} assinante(s) verificados, nenhum pagamento novo neste mês.`);
 }
+
+// ---- PAGAMENTO FORA DE ORDEM (cliente pagou a fatura mais nova com a mais antiga em aberto) ----
+function alertasPagamento(){
+  return (state.subscriptionMembers||[]).filter(m=>m.alertaPagamento && m.status!=='cancelado' && !m.arquivado);
+}
+function blocoAlertasPagamento(){
+  const lista = alertasPagamento();
+  if(!lista.length || !isOwnerLevel()) return '';
+  const br = d => d ? new Date(String(d).slice(0,10)+'T12:00').toLocaleDateString('pt-BR') : '—';
+  return `<div class="card" id="alertas-pagamento" style="padding:18px 20px;margin:16px 0;border-color:var(--warn);">
+    <div class="font-display" style="font-size:16px;font-weight:600;margin-bottom:6px;">${ICON.bell} Pagamento fora de ordem no clube</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:12px;line-height:1.5;">O cliente pagou uma fatura mais nova e deixou a mais antiga em aberto.
+      <b>Acertar</b> faz o pagamento valer pelo mês mais antigo: a fatura em aberto passa a vencer na data da que foi paga (no Asaas). Nenhum pagamento é apagado.</div>
+    ${lista.map(m=>{ const f = m.alertaPagamento; return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--border);">
+      <div style="font-size:13px;line-height:1.5;"><b>${esc(m.name)}</b> pagou em ${br(f.pagoEm)} a fatura de <b>${br(f.pagaDue)}</b>,
+        mas a de <b>${br(f.abertaDue)}</b> está ${f.abertaStatus==='OVERDUE'?'<span style="color:var(--bad);">vencida</span>':'em aberto'}.
+        <div style="font-size:11.5px;color:var(--muted-2);">Ao acertar: a fatura em aberto passa a vencer em ${br(f.pagaDue)}.</div></div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn btn-gold" data-acertar-pag="${esc(m.id)}" style="padding:6px 12px;font-size:12.5px;">Acertar no Asaas</button>
+        <button class="btn btn-ghost" data-ignorar-pag="${esc(m.id)}" style="padding:6px 12px;font-size:12.5px;">Ignorar</button>
+      </div></div>`; }).join('')}
+  </div>`;
+}
+document.addEventListener('click', async ev=>{
+  const ac = ev.target.closest?.('[data-acertar-pag]'), ig = ev.target.closest?.('[data-ignorar-pag]');
+  if(!ac && !ig) return;
+  const id = (ac||ig).dataset.acertarPag || (ac||ig).dataset.ignorarPag;
+  const m = (state.subscriptionMembers||[]).find(x=>x.id===id);
+  if(!m?.alertaPagamento) return;
+  const f = m.alertaPagamento;
+  if(ig){
+    await update(s=>{ const mm = s.subscriptionMembers.find(x=>x.id===id); if(!mm) return;
+      mm.alertaIgnorado = f.pagaId+':'+f.abertaId; mm.alertaPagamento = null;
+      registrarAuditoria(s, 'Ignorou alerta de pagamento fora de ordem', `${mm.name}: pagou ${f.pagaDue}, em aberto ${f.abertaDue}`); });
+    showToast('Alerta ignorado.'); render(); return;
+  }
+  ac.disabled = true; ac.textContent = 'Acertando...';
+  const { data: res, error } = await supa.functions.invoke('asaas-sync', { body:{ action:'fix_payment_order', memberId:id, abertaId:f.abertaId } });
+  if(error || res?.error){ showToast(res?.error || 'Não deu para falar com o servidor agora. Tente de novo.'); ac.disabled = false; ac.textContent = 'Acertar no Asaas'; return; }
+  showToast(`Acertado: a fatura em aberto de ${m.name} agora vence em ${new Date(res.para+'T12:00').toLocaleDateString('pt-BR')}.`);
+  const remoto = await buscarEstadoRemoto(); if(remoto){ state = remoto; migrateState(); }
+  render();
+});
 
 /* ===== ASAAS AUTOMÁTICO =====
    Só o dono (o servidor do Asaas confere que é o dono da barbearia).
