@@ -2020,6 +2020,9 @@ function render(){
   app.querySelectorAll('[data-ir-comissoes]').forEach(b=>b.addEventListener('click', ()=>{
     notifState.open = false; route = 'comissoes'; render();
   }));
+  app.querySelectorAll('[data-pend-abrir]').forEach(b=>b.addEventListener('click', ()=>{
+    notifState.open = false; render(); pendenciasModal();
+  }));
   app.querySelectorAll('[data-notif-accept]').forEach(b=>b.addEventListener('click', async ()=>{
     const req = notifState.items.find(r=>r.id===b.dataset.notifAccept);
     if(req) await acceptBookingRequest(req);
@@ -2039,6 +2042,8 @@ function render(){
     }, 0);
   }
   renderView();
+  renderNotifUI();          // número no sininho (inclui clientes sem baixa)
+  abrirPendenciasDaUrl();   // veio da notificação/WhatsApp de fechamento
 }
 
 function renderView(){
@@ -4127,6 +4132,27 @@ function blockModal(pre, view){
     });
   });
 }
+/* Cliente novo direto do agendamento: se o nome não está em Clientes (nem no
+   clube), devolve o cadastro a criar. null = já existe. { erro } = dado inválido. */
+function clienteNovoDoAgendamento(nome, tel, niver){
+  const n = normNome(nome);
+  if(!n) return null;
+  const existe = (state.clients||[]).some(c=>!c.arquivado && normNome(c.name)===n) ||
+    (state.subscriptionMembers||[]).some(m=>m.status!=='cancelado' && normNome(m.name)===n);
+  if(existe) return null;
+  const phone = String(tel||'').trim();
+  const dig = telNorm(phone);
+  if(phone && !(dig.length===11 && dig[2]==='9') && dig.length!==10) return { erro:'Confira o WhatsApp do cliente novo: DDD + número.' };
+  let birthday = '';
+  const nv = String(niver||'').trim();
+  if(nv){
+    const m = nv.match(/^(\d{1,2})\/(\d{1,2})$/);
+    if(!m || +m[1]<1 || +m[1]>31 || +m[2]<1 || +m[2]>12) return { erro:'Aniversário no formato DD/MM (ex.: 25/03).' };
+    birthday = m[2].padStart(2,'0')+'-'+m[1].padStart(2,'0');
+  }
+  const igual = dig.length>=10 && (state.clients||[]).find(c=>!c.arquivado && telNorm(c.phone)===dig);
+  return { phone, birthday, mesmoTel: igual ? igual.name : null };
+}
 function openApptModal(pre){
   if(servingProfissionaisOk()===false) return;
   // pre = { professionalId, time, date } quando vem de um clique na grade
@@ -4148,6 +4174,14 @@ function openApptModal(pre){
             box-shadow:0 14px 34px -10px rgba(0,0,0,.45);"></div>
         </div>
         <div id="club-note" style="font-size:12px;"></div>
+        <div id="novo-cliente-box" style="display:none;padding:12px 14px;border-radius:10px;border:1px dashed var(--gold);background:var(--panel-2);">
+          <div style="font-size:13px;font-weight:600;margin-bottom:4px;">${ICON.plus} Cliente novo — já fica cadastrado</div>
+          <div style="font-size:11.5px;color:var(--muted-2);margin-bottom:10px;">Não achamos esse nome em Clientes. Preencha o WhatsApp para ele receber a confirmação e o lembrete.</div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <div style="flex:2;min-width:160px;"><label>WhatsApp</label><input id="f-novo-tel" inputmode="tel" placeholder="(22) 99999-9999" style="width:100%;"></div>
+            <div style="flex:1;min-width:110px;"><label>Aniversário</label><input id="f-novo-niver" placeholder="DD/MM" style="width:100%;"></div>
+          </div>
+        </div>
         <div style="display:flex;gap:10px;">
           <div style="flex:1;"><label>Horário</label><input id="f-time" type="time" value="${preTime}" style="width:100%;"></div>
           <div style="flex:1;"><label>Data</label><input id="f-date" type="date" value="${preDate}" style="width:100%;"></div>
@@ -4269,15 +4303,19 @@ function openApptModal(pre){
     };
 
     const fecharSugestoes = ()=>{ caixaSug.style.display='none'; };
+    // cliente novo: cadastra junto com o agendamento (sem precisar ir em Clientes)
+    const caixaNovo = root.querySelector('#novo-cliente-box');
+    const mostrarNovoCliente = (sim)=>{ caixaNovo.style.display = sim ? 'block' : 'none'; };
     const escolher = (nome)=>{
       inputCliente.value = nome;
       fecharSugestoes();
+      mostrarNovoCliente(false);
       atualizaNota();
     };
 
     const buscar = ()=>{
       const termo = norm(inputCliente.value);
-      if(termo.length < 2){ fecharSugestoes(); atualizaNota(); return; }
+      if(termo.length < 2){ fecharSugestoes(); mostrarNovoCliente(false); atualizaNota(); return; }
       // Junta a lista de Clientes com a de assinantes do clube — muitos
       // assinantes vieram da importação do Asaas e não estão em Clientes.
       const mapa = {};
@@ -4292,6 +4330,7 @@ function openApptModal(pre){
         else mapa[k] = { name: m.name, phone: m.phone || '', soAssinante: true };
       });
       const todos = Object.values(mapa);
+      mostrarNovoCliente(!mapa[termo]);
 
       const achados = todos
         .filter(cl=>norm(cl.name).includes(termo))
@@ -4305,7 +4344,7 @@ function openApptModal(pre){
 
       if(achados.length===0){
         caixaSug.innerHTML = `<div style="padding:12px 14px;font-size:12.5px;color:var(--muted-2);">
-          Nenhum cliente com esse nome. Ao salvar, será criado um cadastro novo.
+          Nenhum cliente com esse nome. Preencha o WhatsApp abaixo: o cadastro é criado junto com o agendamento.
         </div>`;
         caixaSug.style.display='block';
         atualizaNota();
@@ -4353,6 +4392,10 @@ function openApptModal(pre){
       if(!client || !time || !date){ showToast('Preencha cliente, data e horário.'); return; }
       const svcs = servicosMarcados();
       if(svcs.length===0){ showToast('Marque ao menos um serviço antes de agendar.'); return; }
+      // cliente novo? cadastra junto (nome + WhatsApp + aniversário)
+      const novoCli = clienteNovoDoAgendamento(client, root.querySelector('#f-novo-tel').value, root.querySelector('#f-novo-niver').value);
+      if(novoCli && novoCli.erro){ showToast(novoCli.erro); return; }
+      if(novoCli && novoCli.mesmoTel && !confirm(`Já existe "${novoCli.mesmoTel}" com este WhatsApp.\n\nCadastrar "${client}" mesmo assim? (Se for a mesma pessoa, cancele e escolha o nome da lista.)`)) return;
       const serviceIds = svcs.map(s=>s.id);
       const durTotal = svcs.reduce((t,s)=>t+(Number(s.duration)||30),0);
       const professionalId = root.querySelector('#f-prof').value;
@@ -4387,9 +4430,13 @@ function openApptModal(pre){
       let criados = 0;
       const idPrimeiro = uid();
       const gravando = update(s=>{
+        if(novoCli && !s.clients.some(c=>!c.arquivado && normNome(c.name)===normNome(client))){
+          s.clients.push({ id:uid(), name:client, phone:novoCli.phone, birthday:novoCli.birthday, notes:'', points:0, referralBonusGiven:false, criadoNoAgendamento:true });
+        }
         datas.forEach(d=>{
           if(conflitos.includes(d)) return;
           s.appointments.push({
+            ...(novoCli?.phone ? { clientPhone: novoCli.phone } : {}),
             id: d===datas.find(x=>!conflitos.includes(x)) ? idPrimeiro : uid(), date:d, time, client, professionalId,
             serviceId: serviceIds[0], serviceIds,
             status:'agendado', confirmed:false, manageToken: novaChaveGerenciar(),
@@ -4408,9 +4455,9 @@ function openApptModal(pre){
         const semBarbeiro = !!(userSession.professionalId && userSession.professionalId===professionalId);
         gravando.then(r=>{ if(r==='ok') enviarEmailAgendamento({ tipo:'confirmacao', shopId: currentShop.id, appointmentId: idPrimeiro, semBarbeiro }); });
       }
-      showToast(recorrente
+      showToast((novoCli ? `${client} cadastrado. ` : '') + (recorrente
         ? `${criados} agendamento(s) criado(s) na série (a cada ${freqDias} dias).`
-        : (dep>0 ? `Agendamento criado. Sinal de ${BRL(dep)} pendente.` : 'Agendamento criado.'));
+        : (dep>0 ? `Agendamento criado. Sinal de ${BRL(dep)} pendente.` : 'Agendamento criado.')));
     });
   });
 }
@@ -4423,6 +4470,15 @@ function renderCaixa(view){
 
   view.innerHTML = `
     ${pageHeader('Caixa', 'Fluxo de caixa do dia', session ? `<button class="btn btn-ghost" id="btn-close-cash" style="border-color:var(--bad);color:var(--bad);">Fechar caixa</button>` : `<button class="btn btn-gold" id="btn-open-cash">${ICON.plus} Abrir caixa</button>`)}
+    ${(()=>{ const sb = podeDarBaixaPendencias() ? atendimentosSemBaixa() : []; const cfg = state.avisoFechamento;
+      return (sb.length ? `<div class="card" style="padding:12px 16px;margin-bottom:14px;border-color:var(--warn);display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <div style="flex:1;min-width:180px;font-size:13.5px;"><b style="color:var(--warn);">⚠ ${sb.length} cliente${sb.length>1?'s':''} sem baixa</b>
+            <span style="color:var(--muted);font-size:12px;"> — horário já passou e continua "agendado".</span></div>
+          <button class="btn btn-gold" id="btn-pendencias" style="padding:8px 14px;">Dar baixa</button>
+        </div>` : '') + (podeConfigurarFechamento() ? `<div style="font-size:12px;color:var(--muted-2);margin:-4px 0 14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${ICON.bell} Aviso de fechamento do dia: ${cfg?.ativo ? `<b style="color:var(--ok);">ligado às ${esc(cfg.hora)}</b>` : 'desligado'}
+          <button class="btn btn-ghost" id="btn-aviso-fechamento" style="padding:4px 10px;font-size:11.5px;">Configurar</button>
+        </div>` : ''); })()}
 
     ${!session ? emptyState('O caixa de hoje ainda não foi aberto.', 'Abra o caixa informando o valor inicial em dinheiro.') : `
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin-bottom:18px;">
@@ -4503,6 +4559,8 @@ function renderCaixa(view){
 
   view.querySelector('#btn-open-cash')?.addEventListener('click', openCashModal);
   view.querySelector('#btn-close-cash')?.addEventListener('click', closeCashModal);
+  view.querySelector('#btn-pendencias')?.addEventListener('click', ()=>pendenciasModal());
+  view.querySelector('#btn-aviso-fechamento')?.addEventListener('click', ()=>avisoFechamentoModal(()=>renderCaixa(view)));
   view.querySelector('#btn-add-in')?.addEventListener('click', ()=>addEntryModal('entrada'));
   view.querySelector('#btn-add-out')?.addEventListener('click', ()=>addEntryModal('saida'));
   view.querySelector('#btn-sangria')?.addEventListener('click', ()=>sangriaModal(view));
@@ -4638,12 +4696,18 @@ function openCashModal(){
 function closeCashModal(){
   const session = openSession();
   const totals = sessionTotals(session);
+  const semBaixa = podeDarBaixaPendencias() ? atendimentosSemBaixa() : [];
   openModal(`
     <div style="padding:22px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
         <div class="font-display" style="font-size:19px;font-weight:600;">Fechar caixa</div>
         <button class="btn btn-ghost" style="padding:6px;" id="m-close">${ICON.x}</button>
       </div>
+      ${semBaixa.length ? `<div style="padding:12px 14px;border-radius:10px;border:1px solid var(--warn);background:var(--panel-2);margin-bottom:14px;">
+        <div style="font-size:13.5px;color:var(--warn);font-weight:600;margin-bottom:4px;">⚠ ${semBaixa.length} cliente${semBaixa.length>1?'s':''} sem baixa</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5;">${semBaixa.slice(0,4).map(a=>esc(a.client)).join(', ')}${semBaixa.length>4?'…':''} — se recebeu de algum, dê baixa antes de contar a gaveta.</div>
+        <button class="btn btn-gold" id="f-dar-baixa" style="width:100%;justify-content:center;">Dar baixa agora</button>
+      </div>` : ''}
       <div style="font-size:13.5px;color:var(--muted);margin-bottom:14px;line-height:1.7;">
         Abertura: <span class="font-mono" style="color:var(--ink);">${BRL(session.openingAmount)}</span><br>
         Entradas: <span class="font-mono" style="color:var(--ok);">${BRL(totals.in)}</span><br>
@@ -4658,6 +4722,7 @@ function closeCashModal(){
     </div>
   `, root=>{
     root.querySelector('#m-close').addEventListener('click', closeModal);
+    root.querySelector('#f-dar-baixa')?.addEventListener('click', ()=>{ closeModal(); pendenciasModal({ depois: closeCashModal }); });
     const inp = root.querySelector('#f-count');
     const dif = root.querySelector('#close-dif');
     const conferir = ()=>{
@@ -4682,6 +4747,7 @@ function closeCashModal(){
     root.querySelector('#f-submit').addEventListener('click', ()=>{
       const val = parseFloat(inp.value);
       if(isNaN(val) || val<0){ showToast('Informe o valor contado.'); return; }
+      if(semBaixa.length && !confirm(`Ainda tem ${semBaixa.length} cliente(s) sem baixa.\n\nFechar o caixa assim mesmo? Eles continuam na lista para dar baixa depois.`)) return;
       const d = val - totals.balance;
       if(Math.abs(d) >= 0.01){
         const txt = d<0 ? `Está faltando ${BRL(Math.abs(d))} na gaveta.` : `Está sobrando ${BRL(d)} na gaveta.`;
@@ -4700,6 +4766,129 @@ function closeCashModal(){
     });
   });
 }
+/* ===== FECHAMENTO DO DIA: CLIENTES SEM BAIXA =====
+   "Sem baixa" = agendado/confirmado que já passou da hora (hoje) ou ficou
+   esquecido nos últimos 7 dias. Mesma regra do servidor (_shared/fechamento.ts),
+   que no horário escolhido avisa o dono no celular e no WhatsApp. Aqui: lista
+   para dar baixa (atendido → receber, faltou, cancelado), sininho e fechar caixa. */
+const PEND_DIAS = 7;
+function podeDarBaixaPendencias(){ return isOwnerLevel() || userSession.role==='recepcionista'; }
+function podeConfigurarFechamento(){ return userSession.role==='dono' && !teamSession; }
+function horaAgoraHHMM(){ const d = new Date(); return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0'); }
+function atendimentosSemBaixa(hoje = todayISO(), agora = horaAgoraHHMM()){
+  const d0 = new Date(hoje+'T12:00'); d0.setDate(d0.getDate()-PEND_DIAS);
+  const inicio = d0.toISOString().slice(0,10);
+  return (state?.appointments||[]).filter(a=>['agendado','confirmado'].includes(a.status) && a.date && a.time &&
+      a.date>=inicio && (a.date<hoje || (a.date===hoje && String(a.time).slice(0,5)<=agora)))
+    .sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
+}
+// no sininho: só com o aviso ligado e depois do horário escolhido (dias anteriores aparecem sempre)
+function pendenciasDoSino(){
+  const cfg = state?.avisoFechamento;
+  if(!cfg?.ativo || !podeDarBaixaPendencias()) return [];
+  const hoje = todayISO(), agora = horaAgoraHHMM();
+  const depoisDaHora = /^\d{2}:\d{2}$/.test(cfg.hora||'') && agora >= cfg.hora;
+  return atendimentosSemBaixa(hoje, agora).filter(a=>a.date<hoje || depoisDaHora);
+}
+function pendenciasModal(opts = {}){
+  const lista = atendimentosSemBaixa();
+  const hoje = todayISO();
+  openModal(`
+    <div style="padding:22px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <div class="font-display" style="font-size:19px;font-weight:600;">Clientes sem baixa</div>
+        <button class="btn btn-ghost" style="padding:6px;" id="m-close">${ICON.x}</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;line-height:1.5;">
+        Horários que já passaram e continuam "agendado". Diga o que aconteceu com cada um.
+      </div>
+      ${lista.length===0 ? `<div style="padding:14px;border-radius:10px;background:var(--panel-2);color:var(--ok);font-size:13.5px;">✓ Tudo certo: nenhum cliente sem baixa.</div>` :
+      `<div style="display:flex;flex-direction:column;gap:10px;max-height:60vh;overflow-y:auto;">
+        ${lista.map(a=>`
+          <div style="padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--panel-2);">
+            <div style="font-size:14px;font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${esc(a.client)} ${clubStarBadge(a.client)}
+              ${a.status==='confirmado'?'<span class="pill pill-ok" style="font-size:10px;">confirmado</span>':''}</div>
+            <div style="font-size:12px;color:var(--muted);margin:3px 0 10px;">
+              <span class="font-mono">${a.date===hoje?'hoje':new Date(a.date+'T12:00').toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit'})} ${esc(String(a.time).slice(0,5))}</span>
+              · ${esc(appointmentServiceNames(a))} · ${esc(profName(a.professionalId))}
+            </div>
+            <div style="display:flex;gap:7px;flex-wrap:wrap;">
+              <button class="btn btn-gold" data-pend-atendido="${a.id}" style="flex:2;justify-content:center;min-width:150px;padding:9px;">${ICON.cash} Atendido — receber</button>
+              <button class="btn btn-ghost" data-pend-faltou="${a.id}" style="flex:1;justify-content:center;min-width:90px;">Faltou</button>
+              <button class="btn btn-ghost" data-pend-cancelar="${a.id}" style="flex:1;justify-content:center;min-width:90px;color:var(--bad);border-color:var(--bad);">Cancelado</button>
+            </div>
+          </div>`).join('')}
+      </div>`}
+      ${opts.depois ? `<button class="btn btn-ghost" id="pend-voltar" style="width:100%;justify-content:center;margin-top:14px;">Voltar ao fechamento do caixa</button>` : ''}
+    </div>
+  `, root=>{
+    const fechar = ()=>{ closeModal(); render(); };
+    root.querySelector('#m-close').addEventListener('click', fechar);
+    root.querySelector('#pend-voltar')?.addEventListener('click', ()=>{ closeModal(); opts.depois(); });
+    const marcar = (id, status, msg)=>{
+      update(s=>{ const y = s.appointments.find(y=>y.id===id); if(y && ['agendado','confirmado'].includes(y.status)) y.status = status; });
+      showToast(msg); closeModal(); render(); pendenciasModal(opts);
+    };
+    root.querySelectorAll('[data-pend-atendido]').forEach(b=>b.addEventListener('click', ()=>{
+      closeModal(); concludeAppt(b.dataset.pendAtendido);
+    }));
+    root.querySelectorAll('[data-pend-faltou]').forEach(b=>b.addEventListener('click', ()=>marcar(b.dataset.pendFaltou, 'faltou', 'Marcado como falta.')));
+    root.querySelectorAll('[data-pend-cancelar]').forEach(b=>b.addEventListener('click', ()=>{
+      const a = state.appointments.find(x=>x.id===b.dataset.pendCancelar);
+      if(!a || !confirm(`Marcar ${a.client} como cancelado?`)) return;
+      marcar(a.id, 'cancelado', 'Agendamento cancelado.');
+    }));
+  });
+}
+function avisoFechamentoModal(onDone){
+  const cfg = state.avisoFechamento || {};
+  openModal(`
+    <div style="padding:22px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <div class="font-display" style="font-size:19px;font-weight:600;">Aviso de fechamento do dia</div>
+        <button class="btn btn-ghost" style="padding:6px;" id="m-close">${ICON.x}</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px;line-height:1.6;">
+        No horário escolhido, se tiver cliente sem baixa, o sistema avisa:
+        <b>notificação no seu celular</b>, <b>WhatsApp no número abaixo</b> (com o WhatsApp automático ligado)
+        e a lista aparece no <b>sininho</b> para você e a recepção darem baixa.
+      </div>
+      <label style="display:flex;align-items:center;gap:9px;font-size:13.5px;cursor:pointer;margin-bottom:12px;">
+        <input type="checkbox" id="af-ativo" ${cfg.ativo?'checked':''} style="width:auto;"> Ligar o aviso
+      </label>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;">
+        <div style="flex:1;min-width:120px;"><label>Horário</label><input id="af-hora" type="time" value="${esc(cfg.hora||'20:00')}" style="width:100%;"></div>
+        <div style="flex:2;min-width:170px;"><label>Seu WhatsApp (dono)</label><input id="af-tel" inputmode="tel" placeholder="(22) 99999-9999" value="${esc(cfg.telefone||'')}" style="width:100%;"></div>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted-2);margin-bottom:14px;line-height:1.5;">Use um número diferente do WhatsApp da barbearia (a barbearia não consegue mandar mensagem para ela mesma). A notificação no celular precisa estar ativada no aparelho (Configurações → Minha conta → "Ativar notificação neste dispositivo").</div>
+      <button class="btn btn-gold" id="af-salvar" style="width:100%;justify-content:center;">Salvar</button>
+    </div>
+  `, root=>{
+    root.querySelector('#m-close').addEventListener('click', closeModal);
+    root.querySelector('#af-salvar').addEventListener('click', ()=>{
+      const ativo = root.querySelector('#af-ativo').checked;
+      const hora = root.querySelector('#af-hora').value;
+      const telefone = root.querySelector('#af-tel').value.trim();
+      if(ativo && !/^\d{2}:\d{2}$/.test(hora)){ showToast('Escolha o horário.'); return; }
+      const dig = telefone.replace(/\D/g,'').replace(/^55(?=\d{10,11}$)/,'');
+      if(telefone && !(dig.length===11 && dig[2]==='9') && dig.length!==10){ showToast('Confira o WhatsApp: DDD + número.'); return; }
+      update(s=>{ s.avisoFechamento = { ativo, hora, telefone }; });
+      closeModal();
+      showToast(ativo ? `Aviso ligado: todo dia às ${hora}.` : 'Aviso de fechamento desligado.');
+      if(onDone) onDone();
+    });
+  });
+}
+// abre a lista quando vem da notificação/WhatsApp (?pendencias=1)
+let pendenciasDaUrlTratada = false;
+function abrirPendenciasDaUrl(){
+  if(pendenciasDaUrlTratada || !state) return;
+  if(new URLSearchParams(location.search).get('pendencias')!=='1') return;
+  pendenciasDaUrlTratada = true;
+  try { history.replaceState(null, '', location.pathname); } catch(e){}
+  if(podeDarBaixaPendencias()) setTimeout(()=>pendenciasModal(), 200);
+}
+
 /* Sangria: tira dinheiro da gaveta durante o dia (banco, cofre, fornecedor) */
 function sangriaModal(view){
   if(!isOwnerLevel() && userSession.role!=='recepcionista'){ showToast('Você não tem permissão para fazer sangria.'); return; }
@@ -6207,6 +6396,97 @@ function retomarMembroModal(id, view){
     });
   });
 }
+/* Lista de membros do clube: abas Ativos / Pausados / Cancelados, sempre em ordem alfabética */
+let filtroMembros = 'ativos';
+const FILTROS_MEMBROS = [['ativos','Ativos'], ['pausados','Pausados'], ['cancelados','Cancelados']];
+function ordemAlfabetica(lista){
+  return lista.slice().sort((a,b)=>String(a.name||'').trim().localeCompare(String(b.name||'').trim(), 'pt-BR', { sensitivity:'base' }));
+}
+function membrosDoFiltro(filtro){
+  const vivos = (state.subscriptionMembers||[]).filter(m=>!m.arquivado);
+  const lista = filtro==='pausados' ? vivos.filter(m=>m.status==='pausado')
+    : filtro==='cancelados' ? vivos.filter(m=>m.status==='cancelado')
+    : vivos.filter(m=>!['pausado','cancelado'].includes(m.status));
+  return ordemAlfabetica(lista);
+}
+/* Reativar assinante CANCELADO. Nada do histórico é apagado (pagamentos e eventos ficam).
+   - Pix/Cartão: a cobrança antiga foi encerrada no Asaas ao cancelar, então cria uma NOVA
+     cobrança mensal lá (precisa do CPF); 1º vencimento em 3 dias, como num cadastro novo.
+   - Dinheiro: volta como "pendente" com o vencimento escolhido; dá baixa ao receber. */
+function reativarMembroModal(id, view){
+  const m = state.subscriptionMembers.find(x=>x.id===id); if(!m || m.status!=='cancelado') return;
+  const planosOk = state.subscriptionPlans || [];
+  const asaasOk = !!(state.asaas?.apiKey || state.asaas?.configured);
+  const metodoInicial = m.paymentMethod==='asaas' && asaasOk ? 'asaas' : 'dinheiro';
+  openModal(`<div style="padding:22px;">
+    <div class="font-display" style="font-size:18px;font-weight:600;margin-bottom:6px;">Reativar assinatura</div>
+    <div style="font-size:13px;color:var(--muted);margin-bottom:14px;line-height:1.6;">${esc(m.name)}${m.canceladoEm?` · cancelado em ${new Date(m.canceladoEm).toLocaleDateString('pt-BR')}`:''}<br>
+      O histórico de pagamentos continua guardado.</div>
+    <label>Plano</label>
+    <select id="r-plano" style="width:100%;margin-bottom:12px;">${planosOk.map(p=>`<option value="${p.id}" ${p.id===m.planId?'selected':''}>${esc(p.name)} — ${BRL(p.price)}/mês</option>`).join('')}</select>
+    <label>Como vai pagar</label>
+    <select id="r-metodo" style="width:100%;margin-bottom:12px;">
+      ${asaasOk ? `<option value="asaas" ${metodoInicial==='asaas'?'selected':''}>Pix/Cartão (Asaas) — cria uma cobrança mensal nova</option>` : ''}
+      <option value="dinheiro" ${metodoInicial==='dinheiro'?'selected':''}>Dinheiro no balcão</option>
+    </select>
+    <div id="r-asaas" style="display:${metodoInicial==='asaas'?'block':'none'};">
+      <label>CPF (o Asaas exige)</label><input id="r-cpf" value="${esc(m.cpf||'')}" inputmode="numeric" placeholder="000.000.000-00" style="width:100%;margin-bottom:6px;">
+      <div style="font-size:11.5px;color:var(--muted-2);margin-bottom:12px;">A 1ª cobrança vence em 3 dias e o cliente recebe o link para pagar.</div>
+    </div>
+    <div id="r-dinheiro" style="display:${metodoInicial==='dinheiro'?'block':'none'};">
+      <label>Vencimento</label><input id="r-venc" type="date" value="${todayISO()}" style="width:100%;margin-bottom:12px;">
+    </div>
+    <div style="display:flex;gap:8px;"><button class="btn btn-ghost" id="m-close" style="flex:1;justify-content:center;">Voltar</button>
+    <button class="btn btn-gold" id="r-ok" style="flex:1;justify-content:center;">Reativar</button></div></div>`, root=>{
+    root.querySelector('#m-close').addEventListener('click', closeModal);
+    root.querySelector('#r-metodo').addEventListener('change', e=>{
+      root.querySelector('#r-asaas').style.display = e.target.value==='asaas' ? 'block' : 'none';
+      root.querySelector('#r-dinheiro').style.display = e.target.value==='dinheiro' ? 'block' : 'none';
+    });
+    root.querySelector('#r-ok').addEventListener('click', async (e)=>{
+      const btn = e.currentTarget;
+      const plano = planosOk.find(p=>p.id===root.querySelector('#r-plano').value);
+      if(!plano){ showToast('Escolha o plano.'); return; }
+      const metodo = root.querySelector('#r-metodo').value;
+      const agora = new Date().toISOString();
+      let mudancas;
+      if(metodo==='asaas'){
+        const cpf = root.querySelector('#r-cpf').value.trim();
+        const dig = cpf.replace(/\D/g,'');
+        if(dig.length!==11 && dig.length!==14){ showToast('Informe o CPF (11 dígitos) para cobrar pelo Asaas.'); return; }
+        btn.disabled = true; btn.textContent = 'Criando cobrança no Asaas...';
+        let result = null, error = null;
+        try {
+          ({ data: result, error } = await supa.functions.invoke('asaas-sync', {
+            body: { action:'create_subscription', memberId: m.id, memberName: m.name, memberPhone: m.phone, memberEmail: m.email || '', memberCpf: cpf, planPrice: plano.price, planName: plano.name } }));
+        } catch(err){ error = err; }
+        btn.disabled = false; btn.textContent = 'Reativar';
+        if(error){ showToast('Falha ao chamar o servidor: '+(error.message||'erro desconhecido')); return; }
+        if(result?.error){ showToast(result.error); return; }
+        const venc = new Date(); venc.setDate(venc.getDate()+3);
+        mudancas = { paymentMethod:'asaas', cpf, asaasSubscriptionId: result.subscriptionId, asaasCustomerId: result.customerId, invoiceUrl: result.invoiceUrl || '',
+          asaasChargeId:'', dueDate: venc.toISOString().slice(0,10) };
+      } else {
+        const venc = root.querySelector('#r-venc').value;
+        if(!/^\d{4}-\d{2}-\d{2}$/.test(venc)){ showToast('Escolha o vencimento.'); return; }
+        mudancas = { paymentMethod:'dinheiro', dueDate: venc, invoiceUrl:'' };
+      }
+      await update(s=>{
+        const x = s.subscriptionMembers.find(x=>x.id===m.id); if(!x) return;
+        if(x.asaasSubscriptionId && mudancas.asaasSubscriptionId !== x.asaasSubscriptionId) x.asaasSubscriptionIdsAnteriores = [...(x.asaasSubscriptionIdsAnteriores||[]), x.asaasSubscriptionId];
+        if(metodo==='dinheiro') x.asaasSubscriptionId = '';
+        Object.assign(x, mudancas, { planId: plano.id, status:'pendente', reativadoEm: agora });
+        delete x.pagoAte; delete x.pausadoAte; delete x.statusAntesDoCancelamento; delete x.trocaAgendada;
+        x.eventos = [...(x.eventos||[]), { at: agora, tipo:'reativado', detalhe: `${plano.name} · ${metodo==='asaas'?'Pix/Cartão (Asaas)':'dinheiro'}` }];
+        registrarAuditoria(s, 'Reativou assinatura do clube', `${m.name} — ${plano.name}`);
+      });
+      closeModal();
+      filtroMembros = 'ativos';
+      showToast(metodo==='asaas' ? `${m.name} reativado. Cobrança nova criada no Asaas.` : `${m.name} reativado. Dê baixa quando receber.`);
+      if(view) renderClube(view);
+    });
+  });
+}
 function cancelarMembroModal(id, view){
   const m = state.subscriptionMembers.find(x=>x.id===id); if(!m) return;
   const viaAsaas = m.paymentMethod==='asaas' && m.asaasSubscriptionId;
@@ -6751,11 +7031,14 @@ function renderClube(view){
     </div>
 
     <div class="font-display" style="font-size:16px;font-weight:600;margin-bottom:10px;">Membros</div>
-    ${state.subscriptionMembers.length===0 ? emptyState('Nenhum membro cadastrado ainda.') : `
+    ${verMembrosArquivados || state.subscriptionMembers.length===0 ? '' : `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+      ${FILTROS_MEMBROS.map(([id, rot])=>`<button class="btn ${filtroMembros===id?'btn-gold':'btn-ghost'}" data-filtro-membros="${id}" style="padding:6px 12px;font-size:12.5px;">${rot} (${membrosDoFiltro(id).length})</button>`).join('')}
+    </div>`}
+    ${state.subscriptionMembers.length===0 ? emptyState('Nenhum membro cadastrado ainda.') : (verMembrosArquivados ? false : membrosDoFiltro(filtroMembros).length===0) ? emptyState(filtroMembros==='pausados' ? 'Nenhum assinante pausado.' : filtroMembros==='cancelados' ? 'Nenhum assinante cancelado.' : 'Nenhum assinante ativo.') : `
       <table>
         <thead><tr><th>Membro</th><th>Plano</th><th>Método</th><th>Vencimento</th><th>Status</th><th></th></tr></thead>
         <tbody>
-        ${state.subscriptionMembers.filter(m=>verMembrosArquivados ? m.arquivado : !m.arquivado).map(m=>{
+        ${(verMembrosArquivados ? ordemAlfabetica(state.subscriptionMembers.filter(m=>m.arquivado)) : membrosDoFiltro(filtroMembros)).map(m=>{
           const plan = state.subscriptionPlans.find(p=>p.id===m.planId);
           return `<tr>
             <td style="font-weight:500;">${esc(m.name)}<div style="font-size:11.5px;color:var(--muted-2);font-weight:400;">${esc(m.phone)}</div></td>
@@ -6769,7 +7052,8 @@ function renderClube(view){
               <button class="btn btn-ghost" style="padding:6px 10px;font-size:12px;" data-access-member="${m.id}" title="Criar acesso ao portal do cliente">${ICON.lock} Acesso</button>
               <button class="btn btn-ghost" style="padding:6px 8px;" data-edit-member="${m.id}">${ICON.edit}</button>
               ${m.arquivado ? `<button class="btn btn-ghost" style="padding:6px 10px;font-size:12px;" data-desarquivar-member="${m.id}">Restaurar</button>`
-               : m.status==='cancelado' ? `<button class="btn btn-ghost" style="padding:6px 8px;" title="Arquivar (o histórico fica)" data-del-member="${m.id}">${ICON.trash}</button>`
+               : m.status==='cancelado' ? `<button class="btn btn-ghost" style="padding:6px 10px;font-size:12px;color:var(--ok);border-color:var(--ok);" data-reativar-member="${m.id}">Reativar</button>
+                  <button class="btn btn-ghost" style="padding:6px 8px;" title="Arquivar (o histórico fica)" data-del-member="${m.id}">${ICON.trash}</button>`
                : `${m.status==='pausado'
                     ? `<button class="btn btn-ghost" style="padding:6px 10px;font-size:12px;" data-retomar-member="${m.id}">Retomar</button>`
                     : `<button class="btn btn-ghost" style="padding:6px 10px;font-size:12px;" data-pausar-member="${m.id}">Pausar</button>`}
@@ -6976,6 +7260,8 @@ function renderClube(view){
     renderClube(view);
   }));
   view.querySelector('#btn-ver-membros-arquivados')?.addEventListener('click', ()=>{ verMembrosArquivados = !verMembrosArquivados; renderClube(view); });
+  view.querySelectorAll('[data-filtro-membros]').forEach(b=>b.addEventListener('click', ()=>{ filtroMembros = b.dataset.filtroMembros; renderClube(view); }));
+  view.querySelectorAll('[data-reativar-member]').forEach(b=>b.addEventListener('click', ()=>reativarMembroModal(b.dataset.reativarMember, view)));
   view.querySelector('#f-save-clube-regras')?.addEventListener('click', ()=>{
     const dias = Math.max(0, Math.min(30, parseInt(view.querySelector('#f-tolerancia').value, 10) || 0));
     const aviso = Math.max(1, Math.min(7, parseInt(view.querySelector('#f-aviso-venc').value, 10) || 1));
@@ -10523,7 +10809,7 @@ function renderNotifUI(){
   const bell = document.getElementById('btn-notif-bell');
   if(bell){
     const saquesPend = isOwnerLevel() ? (state?.withdrawalRequests||[]).filter(w=>w.status==='pendente').length : 0;
-    const count = notifState.items.length + saquesPend;
+    const count = notifState.items.length + saquesPend + (pendenciasDoSino().length ? 1 : 0);
     let b = document.getElementById('notif-badge');
     if(count>0){
       if(!b){ b = document.createElement('span'); b.id='notif-badge'; b.style.cssText='position:absolute;top:-4px;right:-4px;background:var(--bad);color:#fff;font-size:10px;font-weight:700;border-radius:999px;min-width:16px;height:16px;display:flex;align-items:center;justify-content:center;padding:0 4px;'; bell.appendChild(b); }
@@ -10545,11 +10831,19 @@ function notifDropdownContent(){
       <button class="btn btn-ghost" data-ir-comissoes="1" style="padding:5px 10px;font-size:11.5px;">Ver em Comissões</button>
     </div>
   `).join('');
+  // fechamento do dia: clientes sem baixa (dono e recepção)
+  const pend = pendenciasDoSino();
+  const blocoPend = pend.length ? `
+    <div style="padding:10px 12px;border-bottom:1px solid var(--border);background:var(--panel-2);">
+      <div style="font-size:13px;">🔔 <b>${pend.length} cliente${pend.length>1?'s':''} sem baixa</b></div>
+      <div style="font-size:12px;color:var(--muted);margin:2px 0 8px;">${pend.slice(0,3).map(a=>esc(a.client)).join(', ')}${pend.length>3?'…':''}</div>
+      <button class="btn btn-gold" data-pend-abrir="1" style="padding:5px 10px;font-size:11.5px;">Dar baixa</button>
+    </div>` : '';
 
-  if(!notifState.items.length && !saques.length){
+  if(!notifState.items.length && !saques.length && !pend.length){
     return `<div style="padding:16px;font-size:12.5px;color:var(--muted);text-align:center;">Nada de novo por aqui.</div>`;
   }
-  return blocoSaques + notifState.items.map(r=>`
+  return blocoPend + blocoSaques + notifState.items.map(r=>`
     <div style="padding:10px 12px;border-bottom:1px solid var(--border);">
       <div style="font-size:13px;"><b>${esc(r.client_name)}</b> agendou ${r.status==='aceito'?`<span class="pill pill-ok" style="font-size:10px;">já na agenda</span>`:''}</div>
       <div style="font-size:12px;color:var(--muted);margin:2px 0 8px;">${esc(r.service_name)} com ${esc(r.professional_name)} · ${new Date(r.date+'T'+r.time).toLocaleDateString('pt-BR')} às ${esc(r.time)}</div>
@@ -10837,7 +11131,7 @@ async function montarWhatsAuto(caixa){
   carregarHistoricoWhats(caixa);
 }
 
-const WA_STATUS_ROT = { enviado:'enviada', pendente:'na fila', erro:'falhou', expirado:'perdeu a hora' };
+const WA_STATUS_ROT = { enviado:'enviada', pendente:'na fila', erro:'falhou', expirado:'perdeu a hora', push:'notificação no celular' };
 async function carregarHistoricoWhats(caixa){
   const el = caixa.querySelector('#wa-hist');
   if(!el) return;
@@ -10849,8 +11143,8 @@ async function carregarHistoricoWhats(caixa){
   if(error){ el.textContent = 'Não foi possível carregar.'; return; }
   el.innerHTML = (data||[]).length ? data.map(m=>`<div style="display:flex;gap:10px;padding:4px 0;border-bottom:1px solid var(--border);flex-wrap:wrap;">
       <span class="font-mono" style="color:var(--muted-2);">${new Date(m.criado_em).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</span>
-      <span>${esc(m.tipo)}</span><span style="color:var(--muted);">${esc(String(m.destino||'').replace(/^55/,''))}</span>
-      <span style="color:${m.status==='enviado'?'var(--ok)':m.status==='pendente'?'var(--warn)':'var(--bad)'};">${esc(WA_STATUS_ROT[m.status]||m.status)}</span>
+      <span>${esc(m.tipo)}</span><span style="color:var(--muted);">${m.destino==='push'?'celular do dono':esc(String(m.destino||'').replace(/^55/,''))}</span>
+      <span style="color:${m.status==='enviado'||m.status==='push'?'var(--ok)':m.status==='pendente'?'var(--warn)':'var(--bad)'};">${esc(WA_STATUS_ROT[m.status]||m.status)}</span>
       ${m.erro?`<span style="color:var(--muted-2);">${esc(m.erro)}</span>`:''}
     </div>`).join('') : '<div style="color:var(--muted);">Nenhuma mensagem ainda.</div>';
 }
@@ -13590,6 +13884,7 @@ function renderLegalPage(type){
       <li><b>Asaas</b> (quando o dono da barbearia ativa essa integração) — processamento de cobranças recorrentes aos clientes finais da própria barbearia</li>
       <li><b>Resend</b> — envio dos e-mails de confirmação, lembrete e avisos</li>
       <li><b>WhatsApp</b> — quando a barbearia conecta o próprio WhatsApp, as mensagens automáticas (confirmação, lembrete, avisos ao barbeiro e cobrança do clube) saem pelo número dela, por um servidor do Primer Barber que não guarda as conversas</li>
+      <li><b>Anthropic</b> — quando alguém fala com o WhatsApp de suporte do Primer Barber, as mensagens dessa conversa são processadas pela inteligência artificial da Anthropic para gerar a resposta automática. As conversas ficam guardadas por até 180 dias</li>
       <li><b>Serviço de notificações do navegador</b> (Google, Apple ou Mozilla, conforme o aparelho) — entrega dos avisos de novo agendamento, quando a barbearia ativa</li>
       <li><b>Meta (Facebook)</b> — somente na tela de entrar/criar conta da barbearia e somente se a pessoa aceitar os cookies de medição (veja o item 9)</li>
     </ul>
