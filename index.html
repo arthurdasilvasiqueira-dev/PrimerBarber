@@ -6409,6 +6409,71 @@ function membrosDoFiltro(filtro){
     : vivos.filter(m=>!['pausado','cancelado'].includes(m.status));
   return ordemAlfabetica(lista);
 }
+/* Assinante repetido: mesmo CPF ou mesmo telefone (últimos 9 dígitos) de alguém não arquivado. */
+const STATUS_MEMBRO_TXT = { pago:'em dia', pendente:'pendente', atrasado:'atrasado', pausado:'pausado', cancelado:'cancelado' };
+function assinanteRepetido(cpf, phone, ignorarId){
+  const c = String(cpf||'').replace(/\D/g,''), t = String(phone||'').replace(/\D/g,'');
+  const cpfOk = (c.length===11||c.length===14) ? c : '', telOk = t.length>=10 ? t.slice(-9) : '';
+  for(const m of (state.subscriptionMembers||[])){
+    if(!m || m.arquivado || m.id===ignorarId) continue;
+    if(cpfOk && String(m.cpf||'').replace(/\D/g,'')===cpfOk) return { m, por:'cpf' };
+    const mt = String(m.phone||'').replace(/\D/g,'');
+    if(telOk && mt.length>=10 && mt.slice(-9)===telOk) return { m, por:'tel' };
+  }
+  return null;
+}
+/* Conferir com o Asaas: cadastros repetidos (mesmo CPF/telefone), cobrança
+   recorrente a mais e quem aparece cancelado mas segue cobrando no Asaas.
+   O servidor confere e corrige; aqui só mostra e pede a confirmação. */
+async function conferirClubeModal(view){
+  openModal(`<div style="padding:22px;"><div class="font-display" style="font-size:18px;font-weight:600;margin-bottom:8px;">Conferindo com o Asaas...</div>
+    <div style="font-size:13px;color:var(--muted);">Isso pode levar alguns segundos.</div></div>`, ()=>{});
+  const { data: res, error } = await supa.functions.invoke('asaas-sync', { body:{ action:'conferir_clube' } });
+  if(error || res?.error){ closeModal(); showToast(res?.error || 'Não foi possível falar com o servidor. Tente de novo.'); return; }
+  const grupos = res.grupos || [];
+  const dataBR = d => d ? String(d).slice(0,10).split('-').reverse().join('/') : '—';
+  const cartao = (g, i)=>{
+    const p = g.plano;
+    const vivas = p.vivas || [];
+    const subs = Object.entries(g.assinaturas||{});
+    const dono = id => (g.membros.find(m=>m.assinaturas.includes(id))||{}).name || '';
+    return `<div class="card" style="padding:14px;margin-bottom:12px;" data-grupo="${i}">
+      <div style="font-weight:600;margin-bottom:6px;">${esc(g.membros[0].name)}${g.membros.length>1?` <span style="color:var(--muted);font-weight:400;">— ${g.membros.length} cadastros iguais</span>`:''}</div>
+      <div style="font-size:12.5px;color:var(--muted);line-height:1.7;margin-bottom:8px;">
+        ${g.membros.map(m=>`• ${esc(m.name)} — ${esc(STATUS_MEMBRO_TXT[m.status]||m.status)}${m.canceladoSemMotivo?' <b style="color:var(--warn);">(cancelado sem ninguém cancelar)</b>':''}${m.cpf?` · CPF ${esc(m.cpf)}`:''}${m.phone?` · ${esc(m.phone)}`:''} · ${m.pagamentos} pagamento(s)`).join('<br>')}
+      </div>
+      ${subs.length ? `<div style="font-size:12.5px;line-height:1.8;margin-bottom:8px;">${subs.map(([id,s])=>`
+        <label style="display:flex;gap:8px;align-items:center;${s.viva?'':'color:var(--muted-2);'}">
+          ${vivas.length>1 && s.viva ? `<input type="radio" name="manter-${i}" value="${esc(id)}" ${id===p.manter?'checked':''}>` : '<span style="width:13px;"></span>'}
+          <span>${s.viva?'<b style="color:var(--ok);">Cobrando</b>':'Encerrada'} · ${BRL(s.valor)}/mês · ${s.pagas} paga(s)${s.viva?` · próxima ${dataBR(s.proxima)}`:''} · criada ${dataBR(s.criada)}${g.membros.length>1?` · ${esc(dono(id))}`:''}</span>
+        </label>`).join('')}</div>` : ''}
+      <div style="font-size:12.5px;line-height:1.6;margin-bottom:10px;">
+        ${vivas.length>1 ? `O cliente está sendo cobrado <b>${vivas.length} vezes por mês</b> no Asaas. Fica só a marcada; as outras são canceladas lá (as já pagas continuam no histórico).<br>` : ''}
+        ${p.reviver ? 'A cobrança dele continua ativa no Asaas: ele <b>volta a ficar ativo</b> aqui, sem cobrança nova.<br>' : ''}
+        ${p.arquivar.length ? `Fica um cadastro só; ${p.arquivar.length===1?'o outro vai':'os outros vão'} para "Arquivados" com o histórico (o dinheiro do pote não muda).` : ''}
+      </div>
+      <button class="btn btn-gold" data-corrigir="${i}" style="justify-content:center;">Corrigir</button>
+    </div>`;
+  };
+  closeModal();
+  openModal(`<div style="padding:22px;max-height:80vh;overflow:auto;">
+    <div class="font-display" style="font-size:18px;font-weight:600;margin-bottom:6px;">Conferir assinantes com o Asaas</div>
+    ${grupos.length ? `<div style="font-size:13px;color:var(--muted);margin-bottom:14px;line-height:1.6;">Achei ${grupos.length} caso(s) para corrigir. Confira cada um e clique em Corrigir.</div>${grupos.map(cartao).join('')}`
+      : `<div style="font-size:13px;color:var(--muted);margin-bottom:14px;">Tudo certo: nenhum cadastro repetido e ninguém cancelado por engano.</div>`}
+    <button class="btn btn-ghost" id="m-close" style="width:100%;justify-content:center;">Fechar</button></div>`, root=>{
+    root.querySelector('#m-close').addEventListener('click', ()=>{ closeModal(); if(view) renderClube(view); });
+    root.querySelectorAll('[data-corrigir]').forEach(b=>b.addEventListener('click', async ()=>{
+      const i = +b.dataset.corrigir, g = grupos[i];
+      const manter = root.querySelector(`input[name="manter-${i}"]:checked`)?.value || g.plano.manter || '';
+      b.disabled = true; b.textContent = 'Corrigindo...';
+      const { data: r, error: e } = await supa.functions.invoke('asaas-sync', { body:{ action:'corrigir_clube', chave:g.chave, manter } });
+      if(e || r?.error){ b.disabled = false; b.textContent = 'Corrigir'; showToast(r?.error || 'Não foi possível falar com o servidor. Tente de novo.'); return; }
+      const remoto = await buscarEstadoRemoto(); if(remoto){ state = remoto; migrateState(); }
+      b.textContent = '✓ Corrigido';
+      showToast(r.aviso || (r.canceladas ? `Corrigido. ${r.canceladas} cobrança(s) a mais cancelada(s) no Asaas.` : 'Corrigido.'));
+    }));
+  });
+}
 /* Reativar assinante CANCELADO. Nada do histórico é apagado (pagamentos e eventos ficam).
    - Pix/Cartão: a cobrança antiga foi encerrada no Asaas ao cancelar, então cria uma NOVA
      cobrança mensal lá (precisa do CPF); 1º vencimento em 3 dias, como num cadastro novo.
@@ -6465,7 +6530,9 @@ function reativarMembroModal(id, view){
         if(result?.error){ showToast(result.error); return; }
         const venc = new Date(); venc.setDate(venc.getDate()+3);
         mudancas = { paymentMethod:'asaas', cpf, asaasSubscriptionId: result.subscriptionId, asaasCustomerId: result.customerId, invoiceUrl: result.invoiceUrl || '',
-          asaasChargeId:'', dueDate: venc.toISOString().slice(0,10) };
+          asaasChargeId:'', dueDate: result.dueDate || venc.toISOString().slice(0,10) };
+        // a assinatura antiga ainda estava ativa no Asaas: nenhuma cobrança nova foi criada
+        if(result.reaproveitada){ mudancas.reaproveitada = true; mudancas.statusAsaas = ['pago','pendente','atrasado'].includes(result.status) ? result.status : 'pendente'; mudancas.pagoAteAsaas = result.pagoAte || null; }
       } else {
         const venc = root.querySelector('#r-venc').value;
         if(!/^\d{4}-\d{2}-\d{2}$/.test(venc)){ showToast('Escolha o vencimento.'); return; }
@@ -6475,14 +6542,18 @@ function reativarMembroModal(id, view){
         const x = s.subscriptionMembers.find(x=>x.id===m.id); if(!x) return;
         if(x.asaasSubscriptionId && mudancas.asaasSubscriptionId !== x.asaasSubscriptionId) x.asaasSubscriptionIdsAnteriores = [...(x.asaasSubscriptionIdsAnteriores||[]), x.asaasSubscriptionId];
         if(metodo==='dinheiro') x.asaasSubscriptionId = '';
-        Object.assign(x, mudancas, { planId: plano.id, status:'pendente', reativadoEm: agora });
-        delete x.pagoAte; delete x.pausadoAte; delete x.statusAntesDoCancelamento; delete x.trocaAgendada;
-        x.eventos = [...(x.eventos||[]), { at: agora, tipo:'reativado', detalhe: `${plano.name} · ${metodo==='asaas'?'Pix/Cartão (Asaas)':'dinheiro'}` }];
+        const { reaproveitada, statusAsaas, pagoAteAsaas, ...resto } = mudancas;
+        // a assinatura que fica sai da lista das antigas
+        if(Array.isArray(x.asaasSubscriptionIdsAnteriores)) x.asaasSubscriptionIdsAnteriores = x.asaasSubscriptionIdsAnteriores.filter(id=>id!==resto.asaasSubscriptionId);
+        Object.assign(x, resto, { planId: plano.id, status: reaproveitada ? statusAsaas : 'pendente', reativadoEm: agora });
+        delete x.pagoAte; delete x.pausadoAte; delete x.statusAntesDoCancelamento; delete x.trocaAgendada; delete x.canceladoEm; delete x.canceladoMotivo;
+        if(reaproveitada && pagoAteAsaas) x.pagoAte = pagoAteAsaas;
+        x.eventos = [...(x.eventos||[]), { at: agora, tipo:'reativado', detalhe: `${plano.name} · ${metodo==='asaas'?(reaproveitada?'Pix/Cartão (Asaas) — a mesma cobrança, que continuava ativa':'Pix/Cartão (Asaas)'):'dinheiro'}` }];
         registrarAuditoria(s, 'Reativou assinatura do clube', `${m.name} — ${plano.name}`);
       });
       closeModal();
       filtroMembros = 'ativos';
-      showToast(metodo==='asaas' ? `${m.name} reativado. Cobrança nova criada no Asaas.` : `${m.name} reativado. Dê baixa quando receber.`);
+      showToast(metodo==='asaas' ? (mudancas.reaproveitada ? `${m.name} reativado. A cobrança dele continuava ativa no Asaas: nenhuma cobrança nova foi criada.` : `${m.name} reativado. Cobrança nova criada no Asaas.`) : `${m.name} reativado. Dê baixa quando receber.`);
       if(view) renderClube(view);
     });
   });
@@ -6874,6 +6945,7 @@ function renderClube(view){
         </select>
       </div>
       <button class="btn btn-ghost" id="f-save-clube-regras">Salvar regra</button>
+      ${podeConfigurarFechamento() && (state.asaas?.apiKey || state.asaas?.configured) ? `<button class="btn btn-ghost" id="btn-conferir-clube">Conferir duplicados no Asaas</button>` : ''}
       ${state.subscriptionMembers.some(m=>m.arquivado) ? `<button class="btn btn-ghost" id="btn-ver-membros-arquivados">${verMembrosArquivados?'Voltar aos membros':'Ver arquivados ('+state.subscriptionMembers.filter(m=>m.arquivado).length+')'}</button>` : ''}
     </div>
 
@@ -7259,6 +7331,7 @@ function renderClube(view){
     update(s=>{ const x = s.subscriptionMembers.find(x=>x.id===b.dataset.desarquivarMember); if(x){ delete x.arquivado; registrarAuditoria(s, 'Restaurou assinante arquivado', x.name); } });
     renderClube(view);
   }));
+  view.querySelector('#btn-conferir-clube')?.addEventListener('click', ()=>conferirClubeModal(view));
   view.querySelector('#btn-ver-membros-arquivados')?.addEventListener('click', ()=>{ verMembrosArquivados = !verMembrosArquivados; renderClube(view); });
   view.querySelectorAll('[data-filtro-membros]').forEach(b=>b.addEventListener('click', ()=>{ filtroMembros = b.dataset.filtroMembros; renderClube(view); }));
   view.querySelectorAll('[data-reativar-member]').forEach(b=>b.addEventListener('click', ()=>reativarMembroModal(b.dataset.reativarMember, view)));
@@ -7731,6 +7804,10 @@ function memberModal(existing, prefill){
         showToast('Para cobrar pelo Asaas é preciso informar o CPF do cliente.');
         root.querySelector('#f-cpf').focus();
         return;
+      }
+      if(!isEdit){
+        const repetido = assinanteRepetido(cpf, phone);
+        if(repetido && !confirm(`Já existe um assinante com ${repetido.por==='cpf'?'esse CPF':'esse telefone'}: ${repetido.m.name} (${STATUS_MEMBRO_TXT[repetido.m.status]||repetido.m.status}).\n\nSe for a mesma pessoa, use o cadastro dele (ou "Reativar", se estiver cancelado) para não cobrar duas vezes.\n\nCadastrar outro mesmo assim?`)) return;
       }
       if(!isEdit && paymentMethod==='asaas'){
         if(!(state.asaas.apiKey || state.asaas.configured)){ showToast('Configure sua API Key do Asaas em Integração Asaas antes de cadastrar via Pix/Cartão.'); return; }
@@ -11000,6 +11077,30 @@ function montarAvisoTodos(caixa){
 function servicosOfertaRobo(s){
   return ((s||state).services||[]).filter(x=>x.oferecerRobo && !x.hideOnline && !x.arquivado);
 }
+// ASSISTENTE DA EQUIPE: barbeiro/dono manda no WhatsApp da barbearia
+// "marca o Carlos amanhã 15h corte" e o robô agenda. Reconhece pelo telefone
+// do cadastro do profissional (quem decide é o servidor).
+function equipeDoAssistente(s){
+  return ((s||state).professionals||[]).filter(p=>p && !p.arquivado && p.ativo!==false)
+    .map(p=>({ nome:p.name, temTel: String(p.phone||'').replace(/\D/g,'').length>=10 }));
+}
+function blocoAssistenteEquipe(){
+  const ligado = state.roboWhats?.equipe === true;
+  const eq = equipeDoAssistente();
+  const com = eq.filter(x=>x.temTel), sem = eq.filter(x=>!x.temTel);
+  return `
+      <div class="divider-blade" style="margin:14px 0 12px;"></div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;margin-bottom:8px;cursor:pointer;">
+        <input type="checkbox" id="robo-equipe" ${ligado?'checked':''} style="width:auto;"> Assistente da equipe
+      </label>
+      <div style="font-size:12.5px;color:var(--muted);line-height:1.6;">
+        A equipe manda no WhatsApp da barbearia, por exemplo <i>"marca o Carlos amanhã 15h corte"</i> ou <i>"minha agenda hoje"</i>,
+        e o assistente agenda (sempre pede o "sim" antes) e mostra a agenda, sem valores. Cancelar e remarcar continuam pelo sistema.
+        Ele reconhece a pessoa pelo <b>telefone do cadastro em Equipe</b>.
+        <div style="margin-top:6px;">Reconhecidos: ${com.length ? com.map(x=>`<b style="color:var(--ink);">${esc(x.nome)}</b>`).join(', ') : '<i>ninguém</i>'}.</div>
+        ${sem.length ? `<div style="color:var(--warn);margin-top:4px;">Sem telefone no cadastro (não serão reconhecidos): ${sem.map(x=>esc(x.nome)).join(', ')}.</div>` : ''}
+      </div>`;
+}
 async function montarRoboAgenda(caixa){
   caixa.innerHTML = '';
   const st = await chamarWhats('robo_status');
@@ -11021,8 +11122,15 @@ async function montarRoboAgenda(caixa){
         Serviços que o robô oferece como extra: ${ofertas.length ? ofertas.map(x=>`<b style="color:var(--ink);">${esc(x.name)}</b>`).join(', ') : '<i>nenhum</i>'}.
         Para mudar, abra o serviço em <b>Serviços</b> e marque "Robô do WhatsApp pode oferecer".
       </div>
+      ${podeConfigurarFechamento() ? blocoAssistenteEquipe() : ''}
       <div id="robo-msg" style="font-size:12.5px;margin-top:10px;"></div>
     </div>`;
+  const cbEq = caixa.querySelector('#robo-equipe');
+  if(cbEq) cbEq.addEventListener('change', (e)=>{
+    const ligar = e.currentTarget.checked;
+    update(s=>{ s.roboWhats = { ...(s.roboWhats||{}), equipe: ligar }; registrarAuditoria(s, 'Assistente da equipe no WhatsApp', ligar ? 'ligado' : 'desligado'); });
+    showToast(ligar ? 'Assistente da equipe ligado.' : 'Assistente da equipe desligado.');
+  });
   const msg = (t, cor)=>{ const el = caixa.querySelector('#robo-msg'); el.style.color = cor || 'var(--bad)'; el.textContent = t || ''; };
   caixa.querySelector('#robo-ativo').addEventListener('change', async (e)=>{
     const cb = e.currentTarget; const ligar = cb.checked; cb.disabled = true;
